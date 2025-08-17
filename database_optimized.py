@@ -39,6 +39,7 @@ class OptimizedDatabase:
         self._started = False
         self._writer_task = None
         self._init_task = None
+        self._stop_event = asyncio.Event()
 
         # Пытаемся запустить фоновые задачи, если уже есть запущенный event loop
         try:
@@ -63,6 +64,17 @@ class OptimizedDatabase:
     async def _init_database(self):
         """Инициализация базы данных"""
         async with aiosqlite.connect(self.db_path) as db:
+            # Безопасные оптимизации SQLite (часть из них персистентна для файла БД)
+            try:
+                await db.execute("PRAGMA journal_mode=WAL;")
+                await db.execute("PRAGMA synchronous=NORMAL;")
+                await db.execute("PRAGMA temp_store=MEMORY;")
+                # ~20 МБ кэша страниц (отрицательное значение означает KiB)
+                await db.execute("PRAGMA cache_size=-20000;")
+                await db.execute("PRAGMA foreign_keys=ON;")
+            except Exception:
+                # Игнорируем, если окружение не поддерживает некоторые PRAGMA
+                pass
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS chats (
                     chat_id INTEGER PRIMARY KEY,
@@ -179,7 +191,9 @@ class OptimizedDatabase:
             await db.execute("CREATE INDEX IF NOT EXISTS idx_user_messages_time ON user_messages(last_sent)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_message_logs_time ON message_logs(timestamp)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user ON favorites(user_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user_added ON favorites(user_id, added_at)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_drafts_user ON drafts(user_id)")
+            await db.execute("CREATE INDEX IF NOT EXISTS idx_drafts_user_time ON drafts(user_id, timestamp)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_dm_logs_recipient ON dm_logs(recipient_id, timestamp)")
             await db.execute("CREATE INDEX IF NOT EXISTS idx_user_stats_last ON user_stats(last_activity)")
             
@@ -190,7 +204,7 @@ class OptimizedDatabase:
         batch = []
         last_flush = time.time()
         
-        while True:
+        while not self._stop_event.is_set():
             try:
                 # Ждем новую операцию или таймаут
                 try:
@@ -198,7 +212,11 @@ class OptimizedDatabase:
                         self._write_queue.get(), 
                         timeout=self._batch_timeout
                     )
-                    batch.append(operation)
+                    # Сентинел для корректного завершения
+                    if isinstance(operation, tuple) and operation and operation[0] == "__shutdown__":
+                        self._stop_event.set()
+                    else:
+                        batch.append(operation)
                 except asyncio.TimeoutError:
                     pass
                 
@@ -215,6 +233,12 @@ class OptimizedDatabase:
             except Exception as e:
                 logger.error(f"Ошибка в batch writer: {e}")
                 await asyncio.sleep(1)
+        # Финальный флаш перед выходом
+        try:
+            if batch:
+                await self._execute_batch(batch)
+        except Exception as e:
+            logger.error(f"Ошибка финального сохранения batch: {e}")
     
     async def _execute_batch(self, operations: List[Tuple]):
         """Выполняет батч операций"""
@@ -231,6 +255,25 @@ class OptimizedDatabase:
                     logger.error(f"Ошибка выполнения операции {op_type}: {e}")
             
             await db.commit()
+
+    async def close(self):
+        """Корректно останавливает фонового писателя и освобождает ресурсы."""
+        try:
+            if not self._started:
+                return
+            # Сигнализируем о завершении и пробуждаем писателя
+            self._stop_event.set()
+            try:
+                await self._write_queue.put(("__shutdown__",))
+            except Exception:
+                pass
+            if self._writer_task:
+                try:
+                    await self._writer_task
+                except asyncio.CancelledError:
+                    pass
+        except Exception as e:
+            logger.error(f"Ошибка при закрытии БД: {e}")
     
     @lru_cache(maxsize=1000)
     def _get_cache_key(self, user_id: int, chat_id: int) -> str:
@@ -290,6 +333,23 @@ class OptimizedDatabase:
             INSERT OR REPLACE INTO user_stats (user_id, total_messages, last_activity)
             VALUES (?, COALESCE((SELECT total_messages FROM user_stats WHERE user_id = ?), 0) + 1, ?)
         """, (user_id, user_id, current_time))
+
+        # Глобальные агрегаты статистики (независимо от логов)
+        # Счетчик всех сообщений
+        await db.execute(
+            """
+            INSERT INTO meta (key, value) VALUES ('total_messages', 1)
+            ON CONFLICT(key) DO UPDATE SET value = value + 1
+            """
+        )
+        # Метка времени последнего сообщения
+        await db.execute(
+            """
+            INSERT OR REPLACE INTO meta (key, value)
+            VALUES ('last_message_ts', ?)
+            """,
+            (current_time,)
+        )
     
     async def get_cooldown_remaining(self, user_id: int, chat_id: int) -> int:
         """Возвращает оставшееся время кулдауна"""
@@ -526,18 +586,18 @@ class OptimizedDatabase:
             return int(row[0] if row and row[0] is not None else 0)
 
     async def count_total_messages(self) -> int:
-        """Общее количество сообщений (по таблице message_logs)."""
+        """Общее количество сообщений (агрегат из meta, не зависит от логов)."""
         await self._ensure_started()
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("SELECT COUNT(*) FROM message_logs")
+            cursor = await db.execute("SELECT value FROM meta WHERE key = 'total_messages'")
             row = await cursor.fetchone()
-            return int(row[0] if row and row[0] is not None else 0)
+            return int(row[0]) if row and row[0] is not None else 0
 
     async def get_last_message_time(self) -> Optional[float]:
-        """Метка времени последнего сообщения или None."""
+        """Метка времени последнего сообщения (из meta), либо None."""
         await self._ensure_started()
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("SELECT MAX(timestamp) FROM message_logs")
+            cursor = await db.execute("SELECT value FROM meta WHERE key = 'last_message_ts'")
             row = await cursor.fetchone()
             return float(row[0]) if row and row[0] is not None else None
 

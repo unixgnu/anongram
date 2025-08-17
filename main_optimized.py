@@ -1,6 +1,7 @@
 import asyncio
 import os
 import logging
+from logging.handlers import RotatingFileHandler
 import time
 import signal
 import sys
@@ -30,7 +31,7 @@ logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('bot.log', encoding='utf-8'),
+        RotatingFileHandler('bot.log', maxBytes=5_000_000, backupCount=5, encoding='utf-8'),
         logging.StreamHandler()
     ]
 )
@@ -410,6 +411,11 @@ class OptimizedBot:
             # Записываем время выключения
             if self.db:
                 await self.db.record_shutdown()
+                # Корректно закрываем фоновые задачи БД
+                try:
+                    await self.db.close()
+                except Exception as e:
+                    logger.error(f"Ошибка закрытия БД: {e}")
             
             # Закрываем соединения
             if self.bot:
